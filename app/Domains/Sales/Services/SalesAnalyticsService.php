@@ -167,23 +167,21 @@ class SalesAnalyticsService
         $start = ($startDate ?? $date->copy()->subDays(13))->startOfDay();
         $end = ($endDate ?? $date)->endOfDay();
 
-        // One query for all daily revenue + transaction counts in the period.
-        $dailyRows = DB::table('sales')
-            ->leftJoin('payments', function ($join) use ($business) {
-                $join->on('payments.sale_id', '=', 'sales.id')
-                    ->where('payments.business_id', $business->id)
-                    ->where('payments.status', 'paid');
-            })
+        // Collections are grouped by their authoritative receipt timestamp.
+        $dailyRows = DB::table('payments')
+            ->join('sales', 'sales.id', '=', 'payments.sale_id')
+            ->where('payments.business_id', $business->id)
             ->where('sales.business_id', $business->id)
             ->where('sales.branch_id', $branch->id)
-            ->whereBetween('sales.created_at', [$start, $end])
-            ->selectRaw('DATE(sales.created_at) AS sale_date')
+            ->where('payments.status', 'paid')
+            ->whereNotNull('payments.paid_at')
+            ->whereBetween('payments.paid_at', [$start, $end])
+            ->selectRaw('DATE(payments.paid_at) AS payment_date')
             ->selectRaw('COALESCE(SUM(payments.amount), 0) AS revenue')
-            ->selectRaw('COUNT(DISTINCT sales.id) AS transactions')
-            ->groupByRaw('DATE(sales.created_at)')
-            ->orderBy('sale_date')
+            ->groupByRaw('DATE(payments.paid_at)')
+            ->orderBy('payment_date')
             ->get()
-            ->keyBy(fn($row) => (string) $row->sale_date);
+            ->keyBy(fn($row) => (string) $row->payment_date);
 
         // Sales value is aggregated separately so multiple payment records
         // cannot multiply a sale's total.
@@ -193,6 +191,7 @@ class SalesAnalyticsService
             ->whereBetween('created_at', [$start, $end])
             ->selectRaw('DATE(created_at) AS sale_date')
             ->selectRaw('COALESCE(SUM(total), 0) AS sales_value')
+            ->selectRaw('COUNT(*) AS transactions')
             ->groupByRaw('DATE(created_at)')
             ->orderBy('sale_date')
             ->get()
@@ -233,29 +232,26 @@ class SalesAnalyticsService
             $expenses = $expenseRow ? (float) $expenseRow->expenses : 0.0;
 
             $daily[] = [
-                'date' => $cursor->format('M j'),
+                'date' => $cursor->toDateString(),
                 'sales_value' => $salesValue,
                 'revenue' => $revenue,
                 'expenses' => $expenses,
                 'net_result' => $revenue - $expenses,
-                'transactions' => $row ? (int) $row->transactions : 0,
+                'transactions' => $salesRow ? (int) $salesRow->transactions : 0,
             ];
 
             $cursor = $cursor->copy()->addDay();
         }
 
-        // One aggregate query for the period total.
-        $periodTotals = DB::table('sales')
-            ->leftJoin('payments', function ($join) use ($business) {
-                $join->on('payments.sale_id', '=', 'sales.id')
-                    ->where('payments.business_id', $business->id)
-                    ->where('payments.status', 'paid');
-            })
+        $periodTotals = DB::table('payments')
+            ->join('sales', 'sales.id', '=', 'payments.sale_id')
+            ->where('payments.business_id', $business->id)
             ->where('sales.business_id', $business->id)
             ->where('sales.branch_id', $branch->id)
-            ->whereBetween('sales.created_at', [$start, $end])
+            ->where('payments.status', 'paid')
+            ->whereNotNull('payments.paid_at')
+            ->whereBetween('payments.paid_at', [$start, $end])
             ->selectRaw('COALESCE(SUM(payments.amount), 0) AS revenue')
-            ->selectRaw('COUNT(DISTINCT sales.id) AS transactions')
             ->first();
 
         $salesValue = (float) DB::table('sales')
@@ -264,55 +260,50 @@ class SalesAnalyticsService
             ->whereBetween('created_at', [$start, $end])
             ->sum('total');
 
-        // Aggregate paid payments per sale first to prevent duplicate
-        // credit amounts when a customer makes multiple repayments.
-        $paidPaymentsBySale = DB::table('payments')
-            ->select('sale_id')
-            ->selectRaw('SUM(amount) AS paid_amount')
+        $transactions = (int) DB::table('sales')
             ->where('business_id', $business->id)
-            ->where('status', 'paid')
-            ->whereNotNull('sale_id')
-            ->groupBy('sale_id');
+            ->where('branch_id', $branch->id)
+            ->whereBetween('created_at', [$start, $end])
+            ->count();
 
-        $creditTotals = DB::table('credits')
+        $creditSold = (float) DB::table('credits')
             ->join('sales', 'sales.id', '=', 'credits.sale_id')
-            ->leftJoinSub(
-                $paidPaymentsBySale,
-                'paid_payments',
-                fn($join) => $join->on(
-                    'paid_payments.sale_id',
-                    '=',
-                    'sales.id'
-                )
-            )
             ->where('credits.business_id', $business->id)
             ->where('sales.business_id', $business->id)
             ->where('sales.branch_id', $branch->id)
             ->whereBetween('sales.created_at', [$start, $end])
-            ->selectRaw(
-                'COALESCE(SUM(credits.original_amount), 0) AS credit_sold'
-            )
-            ->selectRaw(
-                'COALESCE(SUM(COALESCE(paid_payments.paid_amount, 0)), 0) AS credit_repayments'
-            )
-            ->selectRaw(
-                'COALESCE(SUM(GREATEST(
-            credits.original_amount - COALESCE(paid_payments.paid_amount, 0),
-            0
-        )), 0) AS outstanding_credit'
-            )
-            ->first();
+            ->sum('credits.original_amount');
 
-        $creditSold = (float) ($creditTotals?->credit_sold ?? 0);
-        $creditRepayments = (float) ($creditTotals?->credit_repayments ?? 0);
-        $outstandingCredit = (float) ($creditTotals?->outstanding_credit ?? 0);
+        $creditRepayments = (float) DB::table('payments')
+            ->join('sales', 'sales.id', '=', 'payments.sale_id')
+            ->join('credits', 'credits.sale_id', '=', 'sales.id')
+            ->where('payments.business_id', $business->id)
+            ->where('sales.business_id', $business->id)
+            ->where('credits.business_id', $business->id)
+            ->where('sales.branch_id', $branch->id)
+            ->where('payments.status', 'paid')
+            ->whereNotNull('payments.paid_at')
+            ->whereBetween('payments.paid_at', [$start, $end])
+            ->sum('payments.amount');
 
-        $creditCollectionProgress = $creditSold > 0
-            ? round(($creditRepayments / $creditSold) * 100, 2)
-            : 0.0;
+        // Historical outstanding balances cannot be reconstructed from the
+        // current payment status alone. This is the current branch balance.
+        $creditBalances = DB::table('credits')
+            ->join('sales', 'sales.id', '=', 'credits.sale_id')
+            ->leftJoin('payments', function ($join) use ($business) {
+                $join->on('payments.sale_id', '=', 'sales.id')
+                    ->where('payments.business_id', $business->id)
+                    ->where('payments.status', 'paid');
+            })
+            ->where('credits.business_id', $business->id)
+            ->where('sales.business_id', $business->id)
+            ->where('sales.branch_id', $branch->id)
+            ->selectRaw('credits.id, credits.original_amount, COALESCE(SUM(payments.amount), 0) AS paid_amount')
+            ->groupBy('credits.id', 'credits.original_amount')
+            ->get();
+        $outstandingCredit = (float) $creditBalances->sum(fn($credit) => max(0, (float) $credit->original_amount - (float) $credit->paid_amount));
 
         $revenue = (float) ($periodTotals?->revenue ?? 0);
-        $transactions = (int) ($periodTotals?->transactions ?? 0);
 
         // One aggregate query for top products/services in the same period.
         $top = $this->topItems(
@@ -354,13 +345,16 @@ class SalesAnalyticsService
                 ? round($revenue / $transactions, 2)
                 : 0,
             'credit_performance' => [
+                'credit_originated' => $creditSold,
                 'credit_sold' => $creditSold,
                 'repayments_received' => $creditRepayments,
                 'outstanding_credit' => $outstandingCredit,
-                'collection_progress' => $creditCollectionProgress,
+                'outstanding_basis' => 'current',
             ],
             'daily' => $daily,
             'top_items' => $top,
+            'top_products' => $this->topProducts($business, $branch, 5, $start, $end),
+            'top_services' => $this->topServices($business, $branch, 5, $start, $end),
             'revenue_breakdown' => $revenueBreakdown,
         ];
     }
@@ -595,13 +589,7 @@ class SalesAnalyticsService
         $revenue = (float) ($totals?->revenue ?? 0);
         $transactions = (int) ($totals?->transactions ?? 0);
 
-        $topItems = $this->topItems(
-            $business,
-            $branch,
-            5,
-            $start,
-            $end
-        );
+        $topItems = $this->topItems($business, $branch, 5, $start, $end);
 
         $bestDay = collect($daily)
             ->sortByDesc('revenue')
@@ -624,6 +612,7 @@ class SalesAnalyticsService
             'daily' => $daily,
 
             'top_items' => $topItems,
+            'top_products' => $this->topProducts($business, $branch, 5, $start, $end),
 
             'top_services' => $this->topServices(
                 $business,
@@ -765,6 +754,36 @@ class SalesAnalyticsService
             ->all();
     }
 
+    private function topProducts(Business $business, Branch $branch, int $limit = 5, ?CarbonInterface $start = null, ?CarbonInterface $end = null): array
+    {
+        return $this->topTypedItems($business, $branch, 'product', $limit, $start, $end);
+    }
+
+    private function topTypedItems(Business $business, Branch $branch, string $type, int $limit, ?CarbonInterface $start, ?CarbonInterface $end): array
+    {
+        $query = SaleItem::query()->join('sales', 'sales.id', '=', 'sale_items.sale_id')
+            ->leftJoin('products', 'products.id', '=', 'sale_items.product_id')
+            ->leftJoin('services', 'services.id', '=', 'sale_items.service_id')
+            ->where('sales.business_id', $business->id)->where('sales.branch_id', $branch->id);
+        $type === 'service' ? $query->whereNotNull('sale_items.service_id') : $query->whereNull('sale_items.service_id');
+        if ($start && $end) $query->whereBetween('sales.created_at', [$start, $end]);
+        $totalQuery = SaleItem::query()->join('sales', 'sales.id', '=', 'sale_items.sale_id')
+            ->where('sales.business_id', $business->id)->where('sales.branch_id', $branch->id)
+            ->when($start && $end, fn($q) => $q->whereBetween('sales.created_at', [$start, $end]));
+        $total = (float) $totalQuery->whereNotNull($type === 'service' ? 'sale_items.service_id' : 'sale_items.product_id')->sum('sale_items.total');
+        return $query->select(['sale_items.product_id', 'sale_items.service_id'])->selectRaw("COALESCE(products.name, services.name) AS name")
+            ->selectRaw('SUM(sale_items.quantity) AS units_sold')->selectRaw('SUM(sale_items.total) AS revenue')
+            ->groupBy('sale_items.product_id', 'sale_items.service_id', 'products.name', 'services.name')
+            ->orderByDesc('revenue')->limit($limit)->get()->map(fn($row) => [
+                'item_type' => $type, 'type' => $type, 'name' => $row->name,
+                'service_id' => $type === 'service' ? $row->service_id : null,
+                'service_name' => $type === 'service' ? $row->name : null,
+                'product_id' => $type === 'product' ? $row->product_id : null,
+                'percentage' => $total > 0 ? round(((float) $row->revenue / $total) * 100, 1) : 0.0,
+                'units_sold' => (float) $row->units_sold, 'revenue' => (float) $row->revenue,
+            ])->values()->all();
+    }
+
 
     /**
      * Return the highest-revenue services for the selected branch and period.
@@ -776,70 +795,7 @@ class SalesAnalyticsService
         ?CarbonInterface $start = null,
         ?CarbonInterface $end = null,
     ): array {
-        $query = SaleItem::query()
-            ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
-            ->join('services', 'services.id', '=', 'sale_items.service_id')
-            ->where('sales.business_id', $business->id)
-            ->whereNotNull('sale_items.service_id');
-
-        if ($branch !== null) {
-            $query->where('sales.branch_id', $branch->id);
-        }
-
-        if ($start !== null && $end !== null) {
-            $query->whereBetween('sales.created_at', [$start, $end]);
-        }
-
-        $rows = $query
-            ->select([
-                'sale_items.service_id',
-                'services.name as service_name',
-            ])
-            ->selectRaw('SUM(sale_items.quantity) AS units_sold')
-            ->selectRaw('SUM(sale_items.total) AS revenue')
-            ->groupBy('sale_items.service_id', 'services.name')
-            ->orderByDesc('revenue')
-            ->limit($limit)
-            ->get();
-
-        $serviceRevenue = (float) SaleItem::query()
-            ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
-            ->where('sales.business_id', $business->id)
-            ->whereNotNull('sale_items.service_id')
-            ->when(
-                $branch !== null,
-                fn($query) => $query->where(
-                    'sales.branch_id',
-                    $branch->id
-                )
-            )
-            ->when(
-                $start !== null && $end !== null,
-                fn($query) => $query->whereBetween(
-                    'sales.created_at',
-                    [$start, $end]
-                )
-            )
-            ->sum('sale_items.total');
-
-        return $rows
-            ->map(function ($row) use ($serviceRevenue): array {
-                $revenue = (float) $row->revenue;
-
-                return [
-                    'service_id' => $row->service_id,
-                    'service_name' => $row->service_name,
-                    'name' => $row->service_name,
-                    'item_type' => 'service',
-                    'units_sold' => (float) $row->units_sold,
-                    'revenue' => $revenue,
-                    'percentage' => $serviceRevenue > 0
-                        ? round(($revenue / $serviceRevenue) * 100, 1)
-                        : 0.0,
-                ];
-            })
-            ->values()
-            ->all();
+        return $this->topTypedItems($business, $branch, 'service', $limit, $start, $end);
     }
 
 

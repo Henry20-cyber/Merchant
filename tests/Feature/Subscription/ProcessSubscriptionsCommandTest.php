@@ -75,9 +75,12 @@ class ProcessSubscriptionsCommandTest extends TestCase
         )->toBeTrue();
     }
 
-    public function test_command_moves_expired_grace_period_to_restricted(): void
+    public function test_command_downgrades_expired_grace_period_to_free(): void
     {
         $business = $this->createBusiness();
+        $freePlan = SubscriptionPlan::factory()->create([
+            'slug' => 'free', 'price' => 0, 'is_active' => true,
+        ]);
         $plan = $this->createPlan();
 
         $subscription = Subscription::factory()->create([
@@ -93,16 +96,17 @@ class ProcessSubscriptionsCommandTest extends TestCase
 
         $subscription->refresh();
 
-        expect($subscription->status)
-            ->toBe('restricted');
-
-        expect($subscription->restricted_at)
-            ->not->toBeNull();
+        expect($subscription->status)->toBe('active');
+        expect($subscription->plan_id)->toBe($freePlan->id);
+        expect(Subscription::where('business_id', $business->id)->count())->toBe(1);
     }
 
-    public function test_command_moves_prolonged_restriction_to_suspended(): void
+    public function test_command_recovers_legacy_restricted_subscription_to_free(): void
     {
         $business = $this->createBusiness();
+        $freePlan = SubscriptionPlan::factory()->create([
+            'slug' => 'free', 'price' => 0, 'is_active' => true,
+        ]);
         $plan = $this->createPlan();
 
         $subscription = Subscription::factory()->create([
@@ -117,11 +121,9 @@ class ProcessSubscriptionsCommandTest extends TestCase
 
         $subscription->refresh();
 
-        expect($subscription->status)
-            ->toBe('suspended');
-
-        expect($subscription->ended_at)
-            ->not->toBeNull();
+        expect($subscription->status)->toBe('active');
+        expect($subscription->plan_id)->toBe($freePlan->id);
+        expect($subscription->ended_at)->toBeNull();
     }
 
     public function test_command_does_not_modify_active_subscription_with_future_period(): void

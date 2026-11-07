@@ -55,6 +55,8 @@ class SubscriptionController
             'subscription' => [
                 'id' => $subscription->id,
                 'status' => $subscription->status,
+                'effective_status' => $this->subscriptionService->effectiveStatus($subscription),
+                'is_usable' => $this->subscriptionService->isUsable($subscription),
                 'type' => $subscription->plan?->slug === 'free'
                     ? 'free'
                     : ($subscription->status === 'trial' ? 'trial' : 'paid'),

@@ -389,4 +389,35 @@ class SubscriptionServiceTest extends TestCase
     expect($this->service->isUsable($subscription))
         ->toBeTrue();
 }
+
+    public function test_effective_status_does_not_report_expired_paid_period_as_active(): void
+    {
+        $business = $this->createBusiness();
+        $plan = $this->createPlan('medium');
+        $subscription = Subscription::factory()->create([
+            'business_id' => $business->id,
+            'plan_id' => $plan->id,
+            'status' => 'active',
+            'auto_renew' => true,
+            'current_period_end' => now()->subDays(5),
+        ]);
+
+        expect($this->service->isUsable($subscription))->toBeFalse();
+        expect($this->service->effectiveStatus($subscription))->toBe('past_due');
+    }
+
+    public function test_expired_grace_period_has_an_explicit_effective_status(): void
+    {
+        $business = $this->createBusiness();
+        $plan = $this->createPlan('medium');
+        $subscription = Subscription::factory()->create([
+            'business_id' => $business->id,
+            'plan_id' => $plan->id,
+            'status' => 'grace_period',
+            'grace_period_ends_at' => now()->subMinute(),
+        ]);
+
+        expect($this->service->isUsable($subscription))->toBeFalse();
+        expect($this->service->effectiveStatus($subscription))->toBe('grace_period_expired');
+    }
 }

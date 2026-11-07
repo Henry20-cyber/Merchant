@@ -3,6 +3,7 @@
 namespace Tests\Feature\Subscription;
 
 use App\Domains\Organization\Models\Business;
+use App\Domains\Payment\Models\Payment;
 use App\Domains\Subscription\Models\Subscription;
 use App\Domains\Subscription\Models\SubscriptionPlan;
 use App\Domains\Subscription\Services\SubscriptionLifecycleService;
@@ -67,7 +68,6 @@ class SubscriptionLifecycleServiceTest extends TestCase
     {
         $business = $this->createBusiness();
         $plan = $this->createPlan();
-
         $subscription = $this->createSubscription(
             $business,
             $plan,
@@ -238,10 +238,21 @@ class SubscriptionLifecycleServiceTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_expired_grace_period_becomes_restricted(): void
+    public function test_expired_grace_period_downgrades_to_free_idempotently(): void
     {
         $business = $this->createBusiness();
+        $freePlan = SubscriptionPlan::factory()->create([
+            'slug' => 'free', 'price' => 0, 'branch_limit' => 1,
+            'is_active' => true,
+            'features' => ['advanced_reports' => false, 'sales' => true],
+        ]);
         $plan = $this->createPlan();
+        $otherBusiness = $this->createBusiness();
+        $otherSubscription = $this->createSubscription($otherBusiness, $plan, [
+            'status' => 'grace_period',
+            'current_period_end' => now()->subDays(10),
+            'grace_period_ends_at' => now()->addDay(),
+        ]);
 
         $subscription = $this->createSubscription(
             $business,
@@ -252,21 +263,37 @@ class SubscriptionLifecycleServiceTest extends TestCase
                 'grace_period_ends_at' => now()->subDay(),
             ]
         );
+        $payment = Payment::factory()->forSubscription($subscription)->create([
+            'reference' => 'LIFECYCLE-AUDIT-PAYMENT',
+            'status' => 'paid',
+        ]);
 
+        $subscriptionId = $subscription->id;
         $this->lifecycle->process($subscription);
 
         $subscription->refresh();
 
-        expect($subscription->status)
-            ->toBe('restricted');
-
-        expect($subscription->restricted_at)
-            ->not->toBeNull();
+        expect($subscription->status)->toBe('active');
+        expect($subscription->plan_id)->toBe($freePlan->id);
+        expect($subscription->plan->branch_limit)->toBe(1);
+        expect($subscription->current_period_end)->toBeNull();
+        expect($subscription->id)->toBe($subscriptionId);
+        expect(Subscription::where('business_id', $business->id)->count())->toBe(1);
+        expect($payment->fresh()->subscription_id)->toBe($subscriptionId);
+        expect($payment->fresh()->status)->toBe('paid');
+        expect(app(\App\Domains\Subscription\Services\SubscriptionCapabilityService::class)
+            ->allows($subscription->fresh(), 'advanced_reports'))->toBeFalse();
+        $this->lifecycle->process($subscription);
+        expect(Subscription::where('business_id', $business->id)->count())->toBe(1);
+        expect($business->fresh())->not->toBeNull();
+        expect($otherSubscription->fresh()->plan_id)->toBe($plan->id);
+        expect($otherSubscription->fresh()->status)->toBe('grace_period');
     }
 
-    public function test_grace_period_without_end_date_becomes_restricted(): void
+    public function test_grace_period_without_end_date_downgrades_to_free(): void
     {
         $business = $this->createBusiness();
+        SubscriptionPlan::factory()->create(['slug' => 'free', 'price' => 0, 'is_active' => true]);
         $plan = $this->createPlan();
         $subscription = $this->createSubscription($business, $plan, [
             'status' => 'grace_period',
@@ -276,8 +303,8 @@ class SubscriptionLifecycleServiceTest extends TestCase
 
         $this->lifecycle->process($subscription);
 
-        expect($subscription->refresh()->status)->toBe('restricted');
-        expect($subscription->restricted_at)->not->toBeNull();
+        expect($subscription->refresh()->plan->slug)->toBe('free');
+        expect($subscription->status)->toBe('active');
     }
 
     /*
@@ -286,9 +313,10 @@ class SubscriptionLifecycleServiceTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_restricted_subscription_is_not_immediately_suspended(): void
+    public function test_legacy_restricted_subscription_is_recovered_to_free(): void
     {
         $business = $this->createBusiness();
+        SubscriptionPlan::factory()->create(['slug' => 'free', 'price' => 0, 'is_active' => true]);
         $plan = $this->createPlan();
 
         $subscription = $this->createSubscription(
@@ -302,9 +330,8 @@ class SubscriptionLifecycleServiceTest extends TestCase
 
         $this->lifecycle->process($subscription);
 
-        expect(
-            $subscription->refresh()->status
-        )->toBe('restricted');
+        expect($subscription->refresh()->plan->slug)->toBe('free');
+        expect($subscription->status)->toBe('active');
     }
 
     /*
@@ -313,7 +340,7 @@ class SubscriptionLifecycleServiceTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_prolonged_restriction_becomes_suspended(): void
+    public function test_missing_active_free_plan_fails_without_changing_expired_subscription(): void
     {
         $business = $this->createBusiness();
         $plan = $this->createPlan();
@@ -322,16 +349,14 @@ class SubscriptionLifecycleServiceTest extends TestCase
             $business,
             $plan,
             [
-                'status' => 'restricted',
-                'restricted_at' => now()->subDays(31),
+                'status' => 'grace_period',
+                'grace_period_ends_at' => now()->subMinute(),
             ]
         );
 
-        $this->lifecycle->process($subscription);
-
-        expect(
-            $subscription->refresh()->status
-        )->toBe('suspended');
+        expect(fn () => $this->lifecycle->process($subscription))
+            ->toThrow(\RuntimeException::class, 'active Account Free plan is not configured');
+        expect($subscription->fresh()->status)->toBe('grace_period');
     }
 
     /*
@@ -423,9 +448,10 @@ class SubscriptionLifecycleServiceTest extends TestCase
     |--------------------------------------------------------------------------
     */
 
-    public function test_processing_restricted_subscription_twice_does_not_change_restricted_at(): void
+    public function test_repeated_grace_expiry_processing_does_not_create_duplicate_free_subscriptions(): void
     {
         $business = $this->createBusiness();
+        SubscriptionPlan::factory()->create(['slug' => 'free', 'price' => 0, 'is_active' => true]);
         $plan = $this->createPlan();
 
         $subscription = $this->createSubscription(
@@ -442,17 +468,13 @@ class SubscriptionLifecycleServiceTest extends TestCase
 
         $subscription->refresh();
 
-        $restrictedAt = $subscription->restricted_at;
-
         $this->lifecycle->process($subscription);
 
         $subscription->refresh();
 
-        expect($subscription->status)
-            ->toBe('restricted');
-
-        expect($subscription->restricted_at->equalTo($restrictedAt))
-            ->toBeTrue();
+        expect($subscription->plan->slug)->toBe('free');
+        expect($subscription->status)->toBe('active');
+        expect(Subscription::where('business_id', $business->id)->count())->toBe(1);
     }
 
     public function test_active_free_subscription_without_period_end_remains_active(): void

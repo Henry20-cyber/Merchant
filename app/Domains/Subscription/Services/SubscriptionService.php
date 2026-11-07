@@ -214,6 +214,38 @@ public function isUsable(
         && $subscription->current_period_end->isFuture();
 }
 
+/**
+ * Return the state the merchant should see without relying on the
+ * background lifecycle worker having already persisted an expiry.
+ */
+public function effectiveStatus(Subscription $subscription): string
+{
+    if (! $subscription->plan || ! $subscription->plan->is_active) {
+        return 'inactive';
+    }
+
+    if ($this->isUsable($subscription)) {
+        return $subscription->status;
+    }
+
+    if (in_array($subscription->status, ['trial', 'active'], true)
+        && $subscription->plan?->slug !== 'free'
+        && ($subscription->current_period_end === null
+            || ! $subscription->current_period_end->isFuture())) {
+        return $subscription->status === 'trial' || $subscription->auto_renew
+            ? 'past_due'
+            : 'cancelled';
+    }
+
+    if ($subscription->status === 'grace_period'
+        && ($subscription->grace_period_ends_at === null
+            || ! $subscription->grace_period_ends_at->isFuture())) {
+        return 'grace_period_expired';
+    }
+
+    return $subscription->status;
+}
+
 
     /**
      * Ensure the subscription's plan is active.

@@ -48,6 +48,29 @@ class SubscriptionRenewalServiceTest extends TestCase
         $this->assertEquals($periodEnd->addMonth()->toDateTimeString(), $subscription->current_period_end->toDateTimeString());
     }
 
+    public function test_successful_renewal_during_grace_restores_paid_subscription(): void
+    {
+        $business = Business::factory()->create();
+        $plan = $this->createPlan();
+        $periodEnd = now()->subDays(2);
+        $subscription = $this->createSubscription($business, $plan, [
+            'status' => 'grace_period',
+            'current_period_end' => $periodEnd,
+            'grace_period_ends_at' => now()->addDays(3),
+        ]);
+
+        $payment = app(SubscriptionRenewalService::class)->renew(
+            $this->renewalPayload('PAYSTACK-RENEWAL-DURING-GRACE')
+        );
+
+        $subscription->refresh();
+        $this->assertSame('paid', $payment->status);
+        $this->assertSame($plan->id, $subscription->plan_id);
+        $this->assertSame('active', $subscription->status);
+        $this->assertNull($subscription->grace_period_ends_at);
+        $this->assertTrue($subscription->current_period_end->isFuture());
+    }
+
     public function test_malformed_provider_amount_is_rejected_without_creating_payment(): void
     {
         $business = Business::factory()->create();

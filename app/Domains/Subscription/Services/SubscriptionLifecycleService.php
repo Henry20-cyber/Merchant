@@ -3,16 +3,11 @@
 namespace App\Domains\Subscription\Services;
 
 use App\Domains\Subscription\Models\Subscription;
+use App\Domains\Subscription\Models\SubscriptionPlan;
 use Illuminate\Support\Facades\DB;
 
 class SubscriptionLifecycleService
 {
-    /**
-     * Number of days a restricted subscription remains
-     * recoverable before being suspended.
-     */
-    private const RESTRICTION_DAYS = 30;
-
     /**
      * Number of days granted during the grace period.
      */
@@ -143,52 +138,19 @@ class SubscriptionLifecycleService
                     $subscription->grace_period_ends_at === null ||
                     $subscription->grace_period_ends_at->isPast()
                 ) {
-                    /*
-                     * Do not overwrite restricted_at if another process
-                     * has already restricted this subscription.
-                     */
-                    if ($subscription->restricted_at === null) {
-                        $subscription->forceFill([
-                            'status' => 'restricted',
-                            'restricted_at' => now(),
-                        ])->save();
-                    }
+                    $this->assignFreePlan($subscription);
                 }
 
                 return $subscription->refresh();
             }
 
             /*
-             * ---------------------------------------------------------
-             * RESTRICTED
-             * ---------------------------------------------------------
-             *
-             * After the recovery window expires, suspend the
-             * subscription.
+             * Older records may already have entered the former
+             * restricted state after grace expired. Bring those records
+             * onto the same Free entitlement on the next lifecycle pass.
              */
             if ($subscription->status === 'restricted') {
-                /*
-                 * A legacy/invalid restricted record without
-                 * restricted_at cannot safely be timed.
-                 *
-                 * Leave it restricted until the timestamp exists.
-                 */
-                if ($subscription->restricted_at === null) {
-                    return $subscription;
-                }
-
-                if (
-                    $subscription->restricted_at
-                    ->copy()
-                    ->addDays(self::RESTRICTION_DAYS)
-                    ->isPast()
-                ) {
-                    $subscription->forceFill([
-                        'status' => 'suspended',
-                        'ended_at' => now(),
-                    ])->save();
-                }
-
+                $this->assignFreePlan($subscription);
                 return $subscription->refresh();
             }
 
@@ -200,5 +162,36 @@ class SubscriptionLifecycleService
              */
             return $subscription;
         });
+    }
+
+    /**
+     * Reuse the business's single subscription row and the canonical,
+     * active Free plan. Existing payment rows remain attached for audit.
+     */
+    private function assignFreePlan(Subscription $subscription): void
+    {
+        $freePlan = SubscriptionPlan::query()
+            ->where('slug', 'free')
+            ->where('is_active', true)
+            ->first();
+
+        if (! $freePlan) {
+            throw new \RuntimeException(
+                'Cannot downgrade subscription: the active Account Free plan is not configured.'
+            );
+        }
+
+        $subscription->forceFill([
+            'plan_id' => $freePlan->id,
+            'status' => 'active',
+            'starts_at' => now(),
+            'current_period_start' => null,
+            'current_period_end' => null,
+            'grace_period_ends_at' => null,
+            'restricted_at' => null,
+            'cancelled_at' => null,
+            'ended_at' => null,
+            'auto_renew' => false,
+        ])->save();
     }
 }
