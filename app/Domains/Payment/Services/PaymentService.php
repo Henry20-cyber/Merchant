@@ -5,6 +5,7 @@ namespace App\Domains\Payment\Services;
 use App\Domains\Organization\Models\Business;
 use App\Domains\Payment\Models\Payment;
 use App\Domains\Sales\Models\Sale;
+use App\Domains\Sales\Models\SalesRefund;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Validation\ValidationException;
 
@@ -153,14 +154,19 @@ class PaymentService
      */
     public function paidAmount(Sale $sale): string
     {
-        $amount = Payment::query()
+        $amount = (float) Payment::query()
             ->where('sale_id', $sale->id)
             ->where('business_id', $sale->business_id)
             ->where('status', 'paid')
             ->sum('amount');
 
+        $refunded = (float) SalesRefund::query()
+            ->where('sale_id', $sale->id)
+            ->where('business_id', $sale->business_id)
+            ->sum('amount');
+
         return number_format(
-            (float) $amount,
+            max(0, $amount - $refunded),
             2,
             '.',
             ''
@@ -172,10 +178,17 @@ class PaymentService
      */
     public function remainingBalance(Sale $sale): string
     {
-        return $this->decimalSubtract(
-            (string) $sale->total,
+        $returnedValue = (string) $sale->returns()
+            ->where('business_id', $sale->business_id)
+            ->sum('return_value');
+        $adjustedReceivable = bcsub((string) $sale->total, $returnedValue, 2);
+
+        $balance = $this->decimalSubtract(
+            $adjustedReceivable,
             $this->paidAmount($sale)
         );
+
+        return bccomp($balance, '0.00', 2) < 0 ? '0.00' : $balance;
     }
 
     /**
@@ -185,9 +198,10 @@ class PaymentService
     {
         $paidAmount = $this->paidAmount($sale);
         $balance = $this->remainingBalance($sale);
+        $hasRefund = SalesRefund::query()->where('sale_id', $sale->id)->where('business_id', $sale->business_id)->exists();
 
         if (bccomp($balance, '0.00', 2) <= 0) {
-            $status = 'paid';
+            $status = $hasRefund && bccomp($paidAmount, '0.00', 2) <= 0 ? 'refunded' : 'paid';
         } elseif (bccomp($paidAmount, '0.00', 2) > 0) {
             $status = 'partially_paid';
         } else {

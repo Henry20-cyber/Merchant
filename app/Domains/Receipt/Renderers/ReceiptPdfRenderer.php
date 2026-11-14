@@ -5,6 +5,7 @@ namespace App\Domains\Receipt\Renderers;
 use App\Domains\Receipt\Models\Receipt;
 use App\Domains\Receipt\Services\ReceiptQrCodeService;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Support\Facades\Storage;
 
 class ReceiptPdfRenderer
 {
@@ -38,12 +39,41 @@ class ReceiptPdfRenderer
             )->svg($receipt);
         }
 
+        $snapshot = $receipt->snapshot ?? [];
+        $storedBusiness = $receipt->business;
+        $businessId = $storedBusiness?->id;
+        $logoUrl = data_get($snapshot, 'business.logo');
+
+        // DomPDF remote loading stays disabled. Embed only the logo belonging
+        // to this receipt's business and only when the snapshot URL maps back
+        // to an immutable, business-scoped UUID filename.
+        if ($businessId && is_string($logoUrl)) {
+            $path = parse_url($logoUrl, PHP_URL_PATH);
+            $pattern = '#(?:^|/)(business-logos/'.preg_quote($businessId, '#').'/([0-9a-f-]{36}\.(?:png|jpg|webp)))$#i';
+
+            if (is_string($path) && preg_match($pattern, $path, $matches) === 1) {
+                $candidate = $matches[1];
+                $disk = Storage::disk('public');
+                if ($disk->url($candidate) === $logoUrl && $disk->exists($candidate)) {
+                    $bytes = $disk->get($candidate);
+                    $mime = (new \finfo(FILEINFO_MIME_TYPE))->buffer($bytes);
+                    if (in_array($mime, ['image/png', 'image/jpeg', 'image/webp'], true)) {
+                        data_set(
+                            $snapshot,
+                            'business.logo',
+                            'data:'.$mime.';base64,'.base64_encode($bytes)
+                        );
+                    }
+                }
+            }
+        }
+
         return Pdf::loadView(
             'receipts.show',
             [
                 'verificationQrSvg' => $verificationQrSvg,
                 'receipt' => $receipt,
-                'snapshot' => $receipt->snapshot ?? [],
+                'snapshot' => $snapshot,
                 'format' => $format,
             ]
         )

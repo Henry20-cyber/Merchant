@@ -490,6 +490,30 @@ class SaleApiTest extends TestCase
 
     }
 
+    public function test_sale_return_refund_requires_payments_refund_permission(): void
+    {
+        [$business, $owner] = $this->createBusinessWithOwner();
+        [$product, $unit] = $this->createProductWithStock($business);
+        $created = $this->actingAs($owner)->withHeaders(['X-Business-ID' => $business->id])
+            ->postJson('/api/businesses/current/sales', $this->salePayload($product, $unit));
+        $created->assertSuccessful();
+        $saleId = $created->json('data.id');
+        $saleItemId = $created->json('data.items.0.id');
+        $cashier = $this->createMember($business, 'Cashier');
+
+        $this->actingAs($cashier)->withHeaders(['X-Business-ID' => $business->id])
+            ->postJson('/api/businesses/current/sales/'.$saleId.'/returns', [
+                'items' => [['sale_item_id' => $saleItemId, 'quantity' => 1, 'condition' => 'sellable']],
+            ])->assertCreated();
+
+        $this->actingAs($cashier)->withHeaders(['X-Business-ID' => $business->id])
+            ->postJson('/api/businesses/current/sales/'.$saleId.'/returns', [
+                'items' => [['sale_item_id' => $saleItemId, 'quantity' => 1, 'condition' => 'sellable']],
+                'refund_amount' => 1,
+                'refund_method' => 'cash',
+            ])->assertForbidden();
+    }
+
 
 
     public function test_inventory_staff_cannot_create_sale(): void

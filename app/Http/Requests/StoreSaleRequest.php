@@ -146,8 +146,7 @@ class StoreSaleRequest extends FormRequest
 
             'status' => [
                 'nullable',
-                'string',
-                'max:50',
+                'in:completed,cancelled',
             ],
 
             /*

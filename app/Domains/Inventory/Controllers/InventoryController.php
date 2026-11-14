@@ -62,6 +62,7 @@ class InventoryController
             'product_id' => ['required', 'uuid'],
             'product_unit_id' => ['required', 'uuid'],
             'quantity' => ['required', 'numeric', 'gt:0'],
+            'unit_cost' => ['nullable', 'numeric', 'min:0', 'max:999999999999.99'],
             'note' => ['nullable', 'string', 'max:1000'],
         ]);
 
@@ -78,7 +79,8 @@ class InventoryController
             $unit,
             (float) $validated['quantity'],
             $validated['note'] ?? null,
-            $request->user()
+            $request->user(),
+            isset($validated['unit_cost']) ? (float) $validated['unit_cost'] : null,
         );
 
         $stock->load('product', 'branch');
@@ -97,8 +99,16 @@ class InventoryController
             'product_id' => ['required', 'uuid'],
             'product_unit_id' => ['required', 'uuid'],
             'quantity' => ['required', 'numeric', 'not_in:0'],
+            'reason' => ['nullable', 'in:adjustment,damage_writeoff,purchase_return'],
             'note' => ['nullable', 'string', 'max:1000'],
         ]);
+
+        if (($validated['reason'] ?? 'adjustment') !== 'adjustment' && (float) $validated['quantity'] > 0) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Write-offs and purchase returns must reduce stock.',
+            ], 422);
+        }
 
         [$product, $unit] = $this->resolveProductAndUnit(
             $business,
@@ -113,7 +123,8 @@ class InventoryController
             $unit,
             (float) $validated['quantity'],
             $validated['note'] ?? null,
-            $request->user()
+            $request->user(),
+            $validated['reason'] ?? 'adjustment',
         );
 
         $stock->load('product', 'branch');

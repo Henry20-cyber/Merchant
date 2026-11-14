@@ -331,7 +331,7 @@ class SaleTest extends TestCase
         );
 
         $this->assertEquals(
-            '100.00',
+            '100.000000',
             $item->unit_cost
         );
     }

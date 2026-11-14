@@ -249,6 +249,9 @@ td:nth-child(3) {
     {{-- HEADER --}}
 
     <div class="header">
+        @if(!empty($business['logo']))
+            <img src="{{ $business['logo'] }}" alt="" style="display:block;max-width:100%;max-height:48px;width:auto;height:auto;object-fit:contain;margin:0 auto 8px;">
+        @endif
         <div class="business-name">
             {{ $business['name'] ?? 'Account' }}
         </div>

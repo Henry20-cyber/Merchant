@@ -161,6 +161,16 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
         'current',
     ])->middleware('business.context');
 
+    Route::post('/businesses/current/logo', [
+        BusinessController::class,
+        'uploadLogo',
+    ])->middleware(['business.context', 'permission:business.update']);
+
+    Route::delete('/businesses/current/logo', [
+        BusinessController::class,
+        'deleteLogo',
+    ])->middleware(['business.context', 'permission:business.update']);
+
     /*
     |--------------------------------------------------------------------------
     | Specific Business
@@ -737,6 +747,14 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
             'permission:sales.view',
         ]);
 
+        Route::get('/businesses/current/sales/business-analytics', [
+            SaleController::class,
+            'businessAnalytics',
+        ])->middleware([
+            'subscription.capability:advanced_reports',
+            'permission:sales.view',
+        ]);
+
         /*
         |--------------------------------------------------------------------------
         | Sales History
@@ -774,6 +792,14 @@ Route::middleware(['auth:sanctum', 'throttle:api'])->group(function () {
         Route::post('/businesses/current/sales', [
             SaleController::class,
             'store',
+        ])->middleware([
+            'branch.context',
+            'permission:sales.create',
+        ]);
+
+        Route::post('/businesses/current/sales/{sale}/returns', [
+            SaleController::class,
+            'storeReturn',
         ])->middleware([
             'branch.context',
             'permission:sales.create',

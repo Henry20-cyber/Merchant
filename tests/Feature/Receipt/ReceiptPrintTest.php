@@ -126,6 +126,7 @@ class ReceiptPrintTest extends TestCase
 
                 'business' => [
                     'name' => $business->name,
+                    'logo' => 'https://api.test/storage/business-logos/test/logo.png',
                     'currency' => 'NGN',
                     'timezone' => 'Africa/Lagos',
                 ],
@@ -197,6 +198,11 @@ class ReceiptPrintTest extends TestCase
 
         $response->assertSee(
             $business->name
+        );
+
+        $response->assertSee(
+            '<img src="https://api.test/storage/business-logos/test/logo.png"',
+            false
         );
 
         $response->assertSee(

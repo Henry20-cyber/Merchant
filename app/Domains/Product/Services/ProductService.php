@@ -4,6 +4,7 @@ namespace App\Domains\Product\Services;
 
 use App\Domains\Catalog\Models\Category;
 use App\Domains\Organization\Models\Business;
+use App\Domains\Inventory\Services\InventoryCostingService;
 use App\Domains\Product\Models\Product;
 use App\Domains\Product\Models\ProductUnit;
 use Illuminate\Support\Facades\DB;
@@ -14,6 +15,10 @@ use Illuminate\Validation\ValidationException;
 
 class ProductService
 {
+    public function __construct(
+        private readonly InventoryCostingService $costingService,
+    ) {}
+
     /**
      * Create a product with its mandatory base unit.
      */
@@ -260,10 +265,13 @@ if (
         Business $business,
         array $data
     ): ProductUnit {
-        $this->assertUnitBelongsToBusiness(
-            $unit,
-            $business
-        );
+        $this->assertUnitBelongsToBusiness($unit, $business);
+
+        return DB::transaction(function () use ($unit, $business, $data): ProductUnit {
+            $unit = ProductUnit::query()
+                ->where('business_id', $business->id)
+                ->lockForUpdate()
+                ->findOrFail($unit->id);
 
         if ($unit->is_base_unit) {
             if (
@@ -313,6 +321,10 @@ if (
             'is_purchasable',
         ];
 
+        if (array_key_exists('cost_price', $data)) {
+            $this->costingService->prepareManualCostChange($business, $unit);
+        }
+
         $unit->update(
             array_intersect_key(
                 $data,
@@ -320,7 +332,12 @@ if (
             )
         );
 
+        if (array_key_exists('cost_price', $data)) {
+            $this->costingService->applyManualCost($business, $unit, (float) $data['cost_price']);
+        }
+
         return $unit->refresh();
+        });
     }
 
     /**

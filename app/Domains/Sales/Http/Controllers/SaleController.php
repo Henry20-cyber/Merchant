@@ -7,14 +7,46 @@ use App\Domains\Organization\Services\BusinessContextService;
 use App\Domains\Sales\Models\Sale;
 use App\Domains\Sales\Services\SaleService;
 use App\Domains\Sales\Services\SalesAnalyticsService;
+use App\Domains\Sales\Services\SalesReturnService;
+use App\Domains\Inventory\Services\InventoryAnalyticsService;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreSaleRequest;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class SaleController extends Controller
 {
+    public function storeReturn(Request $request, string $sale, SalesReturnService $returns, BusinessContextService $businessContext, BranchContextService $branchContext): JsonResponse
+    {
+        $actor = $request->user();
+        $business = $businessContext->current($actor);
+        abort_unless($business, 400, 'Business context is required.');
+        $branch = $branchContext->current($actor, $business);
+        abort_unless($branch, 400, 'Branch context is required.');
+        $saleModel = Sale::query()->where('business_id', $business->id)->where('branch_id', $branch->id)->findOrFail($sale);
+        $data = $request->validate([
+            'items' => ['required', 'array', 'min:1'],
+            'items.*.sale_item_id' => ['required', 'uuid', 'distinct'],
+            'items.*.quantity' => ['required', 'numeric', 'gt:0'],
+            'items.*.condition' => ['required', 'in:sellable,damaged'],
+            'refund_amount' => ['sometimes', 'numeric', 'gte:0'],
+            'refund_method' => ['nullable', 'in:cash,bank_transfer,card,mobile_money,other'],
+            'refund_reference' => ['nullable', 'string', 'max:255'],
+            'note' => ['nullable', 'string', 'max:2000'],
+        ]);
+        if ((float) ($data['refund_amount'] ?? 0) > 0 && empty($data['refund_method'])) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['refund_method' => 'A refund method is required for a positive refund.']);
+        }
+        if ((float) ($data['refund_amount'] ?? 0) > 0 && ! $actor->can('payments.refund')) {
+            abort(403, 'The payments.refund permission is required to issue a refund.');
+        }
+
+        $result = $returns->create($business, $saleModel, $actor, $data);
+        return response()->json(['success' => true, 'message' => 'Sale return recorded.', 'data' => $result], 201);
+    }
+
     /**
      * Create a completed sale.
      */
@@ -109,6 +141,11 @@ class SaleController extends Controller
             ], 400);
         }
 
+        $request->validate([
+            'start_date' => ['nullable', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:start_date'],
+        ]);
+
         $query = Sale::query()
             ->where('business_id', $business->id)
             ->where('branch_id', $branch->id)
@@ -171,19 +208,11 @@ class SaleController extends Controller
         }
 
         if ($request->filled('start_date')) {
-            $query->whereDate(
-                'created_at',
-                '>=',
-                $request->date('start_date')
-            );
+            $query->where('created_at', '>=', Carbon::createFromFormat('!Y-m-d', $request->string('start_date')->toString(), $business->timezone ?: config('app.timezone'))->utc());
         }
 
         if ($request->filled('end_date')) {
-            $query->whereDate(
-                'created_at',
-                '<=',
-                $request->date('end_date')
-            );
+            $query->where('created_at', '<=', Carbon::createFromFormat('!Y-m-d', $request->string('end_date')->toString(), $business->timezone ?: config('app.timezone'))->endOfDay()->utc());
         }
 
         $perPage = min(
@@ -195,22 +224,24 @@ class SaleController extends Controller
         );
 
         $sales = $query->paginate($perPage);
+        $saleItemIds = $sales->getCollection()->flatMap(fn (Sale $sale) => $sale->items->pluck('id'));
+        $returnedQuantities = DB::table('sales_return_items')->whereIn('sale_item_id', $saleItemIds)
+            ->select('sale_item_id')->selectRaw('SUM(quantity) AS returned_quantity')->groupBy('sale_item_id')->pluck('returned_quantity', 'sale_item_id');
 
         $sales->getCollection()->transform(
-            function (Sale $sale) {
+            function (Sale $sale) use ($returnedQuantities) {
                 $sale->setRelation(
                     'items',
-                    $sale->items->map(function ($item) {
+                    $sale->items->map(function ($item) use ($returnedQuantities) {
                         $conversionQuantity = $item->productUnit
                             ? (float) $item->productUnit->quantity
                             : 1;
 
                         $soldQuantity = (float) $item->quantity;
 
-                        $item->setAttribute(
-                            'base_quantity',
-                            $soldQuantity * $conversionQuantity
-                        );
+                        $item->setAttribute('base_quantity', $item->base_quantity ?? $soldQuantity * $conversionQuantity);
+                        $item->setAttribute('returned_quantity', (float) ($returnedQuantities[$item->id] ?? 0));
+                        $item->setAttribute('returnable_quantity', max(0, $soldQuantity - (float) ($returnedQuantities[$item->id] ?? 0)));
 
                         $item->setAttribute(
                             'conversion_quantity',
@@ -269,7 +300,7 @@ class SaleController extends Controller
         $analytics = $analyticsService->dashboard(
             $business,
             $branch,
-            now()
+            now($business->timezone)
         );
 
         return response()->json([
@@ -284,6 +315,7 @@ class SaleController extends Controller
     public function advancedAnalytics(
         Request $request,
         SalesAnalyticsService $analyticsService,
+        InventoryAnalyticsService $inventoryAnalyticsService,
         BusinessContextService $businessContext,
         BranchContextService $branchContext
     ): JsonResponse {
@@ -310,30 +342,59 @@ class SaleController extends Controller
             ], 400);
         }
 
-        $startDate = $request->filled('start_date')
-            ? Carbon::parse(
-                $request->input('start_date')
-            )
+        $validated = $request->validate([
+            'start_date' => ['nullable', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:start_date'],
+        ]);
+
+        $startDate = ! empty($validated['start_date'])
+            ? Carbon::createFromFormat('!Y-m-d', $validated['start_date'], $business->timezone)
             : null;
 
-        $endDate = $request->filled('end_date')
-            ? Carbon::parse(
-                $request->input('end_date')
-            )
+        $endDate = ! empty($validated['end_date'])
+            ? Carbon::createFromFormat('!Y-m-d', $validated['end_date'], $business->timezone)
             : null;
+
+        if ($startDate && $endDate && $startDate->diffInDays($endDate) > 366) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Analytics date range cannot exceed 366 days.',
+            ], 422);
+        }
 
         $analytics = $analyticsService->advanced(
             $business,
             $branch,
-            now(),
+            now($business->timezone),
             $startDate,
             $endDate,
         );
+        $analytics['inventory'] = $inventoryAnalyticsService->overview(
+            $business,
+            null,
+            null,
+            $branch,
+        )['overview'];
 
         return response()->json([
             'success' => true,
             'data' => $analytics,
         ]);
+    }
+
+    public function businessAnalytics(Request $request, SalesAnalyticsService $analyticsService, BusinessContextService $businessContext): JsonResponse
+    {
+        $business = $businessContext->current($request->user());
+        abort_unless($business, 400, 'Business context is required.');
+        $validated = $request->validate([
+            'start_date' => ['nullable', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:start_date'],
+        ]);
+        $today = now($business->timezone ?: config('app.timezone'))->toDateString();
+        $end = $validated['end_date'] ?? $today;
+        $start = $validated['start_date'] ?? now($business->timezone ?: config('app.timezone'))->subDays(29)->toDateString();
+        abort_if(\Carbon\Carbon::parse($start)->diffInDays(\Carbon\Carbon::parse($end)) > 366, 422, 'Analytics date range cannot exceed 366 days.');
+        return response()->json(['success' => true, 'data' => $analyticsService->businessAnalytics($business, $start, $end)]);
     }
 
     /**
@@ -380,6 +441,8 @@ class SaleController extends Controller
                 'items.service',
                 'payments',
                 'receipt',
+                'returns.items',
+                'returns.refunds',
             ])
             ->first();
 
@@ -390,19 +453,21 @@ class SaleController extends Controller
             ], 404);
         }
 
+        $returned = DB::table('sales_return_items')->whereIn('sale_item_id', $record->items->pluck('id'))
+            ->select('sale_item_id')->selectRaw('SUM(quantity) AS returned_quantity')->groupBy('sale_item_id')->pluck('returned_quantity', 'sale_item_id');
+
         $record->setRelation(
             'items',
-            $record->items->map(function ($item) {
+            $record->items->map(function ($item) use ($returned) {
                 $conversionQuantity = $item->productUnit
                     ? (float) $item->productUnit->quantity
                     : 1;
 
                 $soldQuantity = (float) $item->quantity;
 
-                $item->setAttribute(
-                    'base_quantity',
-                    $soldQuantity * $conversionQuantity
-                );
+                $item->setAttribute('base_quantity', $item->base_quantity ?? $soldQuantity * $conversionQuantity);
+                $item->setAttribute('returned_quantity', (float) ($returned[$item->id] ?? 0));
+                $item->setAttribute('returnable_quantity', max(0, $soldQuantity - (float) ($returned[$item->id] ?? 0)));
 
                 $item->setAttribute(
                     'conversion_quantity',

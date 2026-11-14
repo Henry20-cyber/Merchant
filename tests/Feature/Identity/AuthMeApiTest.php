@@ -48,7 +48,8 @@ class AuthMeApiTest extends TestCase
             ->assertJsonPath('success', true)
             ->assertJsonPath('user.id', $user->id)
             ->assertJsonPath('user.email', $user->email)
-            ->assertJsonPath('business.id', $business->id);
+            ->assertJsonPath('business.id', $business->id)
+            ->assertJsonPath('business.vat_enabled', (bool) $business->vat_enabled);
     }
 
     public function test_auth_me_remains_authenticated_with_business_header(): void

@@ -4,16 +4,20 @@ namespace Tests\Feature\Sales;
 
 use App\Domains\Inventory\Models\Stock;
 use App\Domains\Inventory\Models\StockMovement;
+use App\Domains\Inventory\Services\StockService;
 use App\Domains\Organization\Models\Business;
 use App\Domains\Organization\Models\Branch;
 use App\Domains\Product\Models\Product;
 use App\Domains\Product\Models\ProductUnit;
+use App\Domains\Product\Services\ProductService;
 use App\Domains\Sales\Models\Sale;
 use App\Domains\Sales\Services\SaleService;
+use App\Domains\Sales\Services\SalesReturnService;
 use App\Domains\Service\Models\Service;
 use App\Domains\Subscription\Models\Subscription;
 use App\Domains\Subscription\Models\SubscriptionPlan;
 use App\Domains\Organization\Models\BusinessUser;
+use App\Domains\Customer\Models\Customer;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Validation\ValidationException;
@@ -166,6 +170,145 @@ class SaleServiceTest extends TestCase
             'unit_price' => 15000,
             'quantity' => 1,
             'total' => 15000,
+        ]);
+    }
+
+    public function test_cancelled_sale_does_not_consume_stock_or_create_cogs(): void
+    {
+        $business = Business::factory()->create();
+        $this->createSubscriptionFor($business);
+        $branch = $this->createBranchFor($business);
+        $cashier = $this->createCashierFor($business);
+        [$product, $unit] = $this->createProductWithUnit($business, 100, 150);
+        $stock = Stock::create([
+            'business_id' => $business->id,
+            'branch_id' => $branch->id,
+            'product_id' => $product->id,
+            'quantity' => 10,
+            'reorder_level' => 0,
+        ]);
+
+        $sale = app(SaleService::class)->create($business, $branch, $cashier, [[
+            'product_id' => $product->id,
+            'product_unit_id' => $unit->id,
+            'quantity' => 2,
+        ]], ['status' => 'cancelled']);
+
+        $item = $sale->items()->firstOrFail();
+        $this->assertSame('cancelled', $sale->status);
+        $this->assertSame(10.0, (float) $stock->fresh()->quantity);
+        $this->assertSame('cancelled', $item->cost_basis_status);
+        $this->assertNull($item->unit_cost);
+        $this->assertDatabaseCount('stock_movements', 0);
+    }
+
+    public function test_manual_cost_edit_does_not_rewrite_sale_cost_snapshot(): void
+    {
+        $business = Business::factory()->create();
+        $this->createSubscriptionFor($business);
+        $branch = $this->createBranchFor($business);
+        $cashier = $this->createCashierFor($business);
+        [$product, $unit] = $this->createProductWithUnit($business, 100, 150);
+        app(StockService::class)->receive($business, $branch, $product, $unit, 10, null, null, 100);
+
+        $sale = app(SaleService::class)->create($business, $branch, $cashier, [[
+            'product_id' => $product->id,
+            'product_unit_id' => $unit->id,
+            'quantity' => 2,
+        ]]);
+        $snapshot = $sale->items()->firstOrFail();
+
+        app(ProductService::class)->updateUnit($unit, $business, ['cost_price' => 150]);
+
+        $snapshot->refresh();
+        $balance = \App\Domains\Inventory\Models\InventoryCostBalance::where('branch_id', $branch->id)
+            ->where('product_id', $product->id)
+            ->firstOrFail();
+        $this->assertEquals(100, (float) $snapshot->unit_cost);
+        $this->assertEquals(200, (float) $snapshot->costed_cogs);
+        $this->assertEquals(150, (float) $balance->average_unit_cost);
+        $this->assertDatabaseHas('inventory_cost_entries', ['type' => 'manual_cost_adjustment']);
+    }
+
+    public function test_sellable_return_restores_historical_cost_and_refunds_recorded_payment(): void
+    {
+        $business = Business::factory()->create();
+        $this->createSubscriptionFor($business);
+        $branch = $this->createBranchFor($business);
+        $cashier = $this->createCashierFor($business);
+        [$product, $unit] = $this->createProductWithUnit($business, 100, 150);
+        app(StockService::class)->receive($business, $branch, $product, $unit, 5, null, null, 100);
+        $sale = app(SaleService::class)->create($business, $branch, $cashier, [[
+            'product_id' => $product->id, 'product_unit_id' => $unit->id, 'quantity' => 2,
+        ]]);
+        $item = $sale->items()->firstOrFail();
+
+        $returned = app(SalesReturnService::class)->create($business, $sale, $cashier, [
+            'items' => [['sale_item_id' => $item->id, 'quantity' => 1, 'condition' => 'sellable']],
+            'refund_amount' => 75,
+            'refund_method' => 'cash',
+        ]);
+
+        $this->assertEquals(4, (float) Stock::where('branch_id', $branch->id)->where('product_id', $product->id)->value('quantity'));
+        $this->assertEquals(100, (float) $returned->cogs_reversed);
+        $this->assertEquals(75, (float) $returned->refunds()->sum('amount'));
+        $this->assertSame('0.00', app(\App\Domains\Payment\Services\PaymentService::class)->remainingBalance($sale->fresh()));
+        $this->assertDatabaseHas('inventory_cost_entries', ['reference_type' => 'sales_return', 'type' => 'sales_return_restock']);
+
+        app(SalesReturnService::class)->create($business, $sale, $cashier, [
+            'items' => [['sale_item_id' => $item->id, 'quantity' => 1, 'condition' => 'damaged']],
+        ]);
+        $this->assertSame('0.00', app(\App\Domains\Payment\Services\PaymentService::class)->remainingBalance($sale->fresh()));
+        $this->assertSame(2, \App\Domains\Sales\Models\SalesReturnItem::query()->where('sale_item_id', $item->id)->count());
+    }
+
+    public function test_partial_and_full_returns_reduce_credit_receivable_without_changing_payment_history(): void
+    {
+        $business = Business::factory()->create();
+        $this->createSubscriptionFor($business);
+        $branch = $this->createBranchFor($business);
+        $cashier = $this->createCashierFor($business);
+        [$product, $unit] = $this->createProductWithUnit($business, 100, 150);
+        app(StockService::class)->receive($business, $branch, $product, $unit, 5, null, null, 100);
+        $customer = Customer::factory()->create(['business_id' => $business->id, 'status' => 'active']);
+        $sale = app(SaleService::class)->create($business, $branch, $cashier, [[
+            'product_id' => $product->id, 'product_unit_id' => $unit->id, 'quantity' => 2,
+        ]], ['payment_method' => 'credit', 'customer_id' => $customer->id]);
+        $item = $sale->items()->firstOrFail();
+        $paymentsBefore = $sale->payments()->count();
+
+        app(SalesReturnService::class)->create($business, $sale, $cashier, [
+            'items' => [['sale_item_id' => $item->id, 'quantity' => 1, 'condition' => 'sellable']],
+        ]);
+        $this->assertSame('150.00', app(\App\Domains\Payment\Services\PaymentService::class)->remainingBalance($sale->fresh()));
+
+        app(SalesReturnService::class)->create($business, $sale, $cashier, [
+            'items' => [['sale_item_id' => $item->id, 'quantity' => 1, 'condition' => 'damaged']],
+        ]);
+        $this->assertSame('0.00', app(\App\Domains\Payment\Services\PaymentService::class)->remainingBalance($sale->fresh()));
+        $this->assertSame($paymentsBefore, $sale->payments()->count());
+    }
+
+    public function test_damaged_return_does_not_restock_or_reverse_historical_cogs_and_cannot_overreturn(): void
+    {
+        $business = Business::factory()->create();
+        $this->createSubscriptionFor($business);
+        $branch = $this->createBranchFor($business);
+        $cashier = $this->createCashierFor($business);
+        [$product, $unit] = $this->createProductWithUnit($business, 100, 150);
+        app(StockService::class)->receive($business, $branch, $product, $unit, 5, null, null, 100);
+        $sale = app(SaleService::class)->create($business, $branch, $cashier, [[
+            'product_id' => $product->id, 'product_unit_id' => $unit->id, 'quantity' => 2,
+        ]]);
+        $item = $sale->items()->firstOrFail();
+        $returned = app(SalesReturnService::class)->create($business, $sale, $cashier, [
+            'items' => [['sale_item_id' => $item->id, 'quantity' => 1, 'condition' => 'damaged']],
+        ]);
+        $this->assertEquals(3, (float) \App\Domains\Inventory\Models\Stock::where('branch_id', $branch->id)->where('product_id', $product->id)->value('quantity'));
+        $this->assertEquals(0, (float) $returned->cogs_reversed);
+        $this->expectException(ValidationException::class);
+        app(SalesReturnService::class)->create($business, $sale, $cashier, [
+            'items' => [['sale_item_id' => $item->id, 'quantity' => 2, 'condition' => 'sellable']],
         ]);
     }
 
@@ -430,7 +573,7 @@ class SaleServiceTest extends TestCase
         );
     }
 
-    public function test_product_sale_uses_catalog_cost_even_when_client_supplies_unit_cost(): void
+    public function test_product_sale_uses_recorded_acquisition_cost_even_when_client_supplies_unit_cost(): void
     {
         $business = Business::factory()->create();
 
@@ -465,13 +608,7 @@ class SaleServiceTest extends TestCase
         /*
          * Stock is stored in canonical base units.
          */
-        Stock::create([
-            'business_id' => $business->id,
-            'branch_id' => $branch->id,
-            'product_id' => $product->id,
-            'quantity' => 10,
-            'reorder_level' => 2,
-        ]);
+        app(StockService::class)->receive($business, $branch, $product, $unit, 10, null, null, 5000);
 
         $sale = app(SaleService::class)->create(
             $business,
@@ -505,7 +642,8 @@ class SaleServiceTest extends TestCase
         );
 
         /*
-         * Cost must always come from the catalog.
+         * Cost comes from the recorded acquisition receipt, not the
+         * catalog field or client-supplied value.
          */
         $this->assertEquals(
             5000,

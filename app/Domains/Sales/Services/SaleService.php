@@ -6,6 +6,7 @@ use App\Domains\Customer\Models\Customer;
 use App\Domains\Inventory\Models\Stock;
 use App\Domains\Inventory\Models\StockMovement;
 use App\Domains\Inventory\Services\InventoryQuantityConverter;
+use App\Domains\Inventory\Services\InventoryCostingService;
 use App\Domains\Organization\Models\Business;
 use App\Domains\Organization\Models\Branch;
 use App\Domains\Product\Models\Product;
@@ -32,19 +33,22 @@ class SaleService
     private InventoryQuantityConverter $quantityConverter;
 
     private CreditService $creditService;
+    private InventoryCostingService $costingService;
 
     public function __construct(
         UsageService $usageService,
         PaymentService $paymentService,
         ReceiptService $receiptService,
         InventoryQuantityConverter $quantityConverter,
-        CreditService $creditService
+        CreditService $creditService,
+        InventoryCostingService $costingService,
     ) {
         $this->usageService = $usageService;
         $this->paymentService = $paymentService;
         $this->receiptService = $receiptService;
         $this->quantityConverter = $quantityConverter;
         $this->creditService = $creditService;
+        $this->costingService = $costingService;
     }
 
     /**
@@ -267,11 +271,31 @@ class SaleService
              * --------------------------------------------------------------
              */
             foreach ($preparedItems as $prepared) {
-                $this->createItemAndMovement(
-                    $sale,
-                    $cashier,
-                    $prepared
-                );
+                if ($sale->status === 'completed') {
+                    $this->createItemAndMovement(
+                        $sale,
+                        $cashier,
+                        $prepared,
+                        $business,
+                        $branch,
+                    );
+                } else {
+                    SaleItem::create([
+                        'sale_id' => $sale->id,
+                        'product_id' => $prepared['product']?->id,
+                        'product_unit_id' => $prepared['unit']?->id,
+                        'service_id' => $prepared['service']?->id,
+                        'quantity' => $prepared['quantity'],
+                        'base_quantity' => $prepared['base_quantity'],
+                        'costed_quantity' => null,
+                        'unit_price' => $prepared['unit_price'],
+                        'unit_cost' => null,
+                        'cost_basis_status' => 'cancelled',
+                        'costed_cogs' => null,
+                        'discount' => $prepared['discount'],
+                        'total' => $prepared['total'],
+                    ]);
+                }
             }
 
             /*
@@ -733,7 +757,9 @@ class SaleService
     private function createItemAndMovement(
         Sale $sale,
         User $cashier,
-        array $prepared
+        array $prepared,
+        Business $business,
+        Branch $branch,
     ): SaleItem {
         /*
          * --------------------------------------------------------------
@@ -753,6 +779,10 @@ class SaleService
                 'service_id' => $prepared['service']->id,
 
                 'quantity' => $prepared['quantity'],
+
+                'base_quantity' => null,
+
+                'costed_quantity' => null,
 
                 'unit_price' => $prepared['unit_price'],
 
@@ -788,6 +818,17 @@ class SaleService
          * 24 Pieces
          */
         $baseQuantity = $prepared['base_quantity'];
+
+        $costSnapshot = $this->costingService->consumeSale(
+            $business,
+            $branch,
+            $prepared['product'],
+            $prepared['unit'],
+            $stock,
+            $baseQuantity,
+            (string) $sale->id,
+            $cashier,
+        );
 
         /*
          * Stock is always stored in base units.
@@ -827,9 +868,17 @@ class SaleService
 
             'quantity' => $quantity,
 
+            'base_quantity' => $baseQuantity,
+
             'unit_price' => $prepared['unit_price'],
 
-            'unit_cost' => $prepared['unit_cost'],
+            'unit_cost' => $costSnapshot['unit_cost'],
+
+            'cost_basis_status' => $costSnapshot['cost_basis_status'],
+
+            'costed_cogs' => $costSnapshot['costed_cogs'],
+
+            'costed_quantity' => $costSnapshot['costed_quantity'],
 
             'discount' => $prepared['discount'],
 

@@ -2806,6 +2806,48 @@ class SalesAnalyticsTest extends TestCase
             ->assertJsonPath('data.transactions', 1);
     }
 
+    public function test_advanced_analytics_reports_profit_from_sale_cost_snapshots(): void
+    {
+        $sale = $this->createSale($this->branchA, 100);
+        $product = Product::factory()->create(['business_id' => $this->business->id, 'name' => 'Margin item']);
+        $unit = ProductUnit::factory()->create([
+            'business_id' => $this->business->id,
+            'product_id' => $product->id,
+            'is_base_unit' => true,
+            'cost_price' => 999,
+        ]);
+        SaleItem::create([
+            'sale_id' => $sale->id,
+            'product_id' => $product->id,
+            'product_unit_id' => $unit->id,
+            'quantity' => 2,
+            'unit_price' => 50,
+            'unit_cost' => 40,
+            'discount' => 0,
+            'total' => 100,
+        ]);
+
+        $analytics = app(SalesAnalyticsService::class)->advanced(
+            $this->business,
+            $this->branchA,
+            now(),
+            now()->startOfDay(),
+            now()->endOfDay(),
+        );
+
+        $this->assertSame(100.0, $analytics['financial_performance']['recognized_revenue']);
+        $this->assertSame(80.0, $analytics['financial_performance']['cogs']);
+        $this->assertSame(20.0, $analytics['financial_performance']['gross_profit']);
+        $this->assertSame(20.0, $analytics['financial_performance']['operating_profit']);
+        $this->assertSame(20.0, $analytics['product_profitability'][0]['gross_profit']);
+
+        $dashboard = app(SalesAnalyticsService::class)->dashboard($this->business, $this->branchA, now());
+        $this->assertSame(100.0, $dashboard['daily']['recognized_revenue']);
+        $this->assertSame(80.0, $dashboard['daily']['cogs']);
+        $this->assertSame(20.0, $dashboard['daily']['gross_profit']);
+        $this->assertSame(2.0, $dashboard['daily']['products_sold']);
+    }
+
     public function test_switching_branch_changes_advanced_analytics(): void
     {
         $saleA = $this->createSale($this->branchA, 10000);

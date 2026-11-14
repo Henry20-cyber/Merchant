@@ -10,6 +10,7 @@ use App\Domains\Identity\Services\RoleService;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Password;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\DB;
@@ -197,6 +198,9 @@ public function me(Request $request): JsonResponse
                 'id' => $business->id,
                 'merchant_id' => $business->merchant_id,
                 'name' => $business->name,
+                'logo' => $business->logo
+                    ? Storage::disk('public')->url($business->logo)
+                    : null,
                 'slug' => $business->slug,
                 'phone' => $business->phone,
                 'email' => $business->email,
@@ -204,6 +208,7 @@ public function me(Request $request): JsonResponse
                 'city' => $business->city,
                 'state' => $business->state,
                 'status' => $business->status,
+                'vat_enabled' => (bool) $business->vat_enabled,
             ]
             : null,
 

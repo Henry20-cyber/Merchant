@@ -23,8 +23,12 @@ class SaleItem extends Model
         'product_unit_id',
         'service_id',
         'quantity',
+        'base_quantity',
+        'costed_quantity',
         'unit_price',
         'unit_cost',
+        'cost_basis_status',
+        'costed_cogs',
         'discount',
         'total',
     ];
@@ -33,8 +37,11 @@ class SaleItem extends Model
     {
         return [
             'quantity' => 'decimal:4',
+            'base_quantity' => 'decimal:4',
+            'costed_quantity' => 'decimal:4',
             'unit_price' => 'decimal:2',
-            'unit_cost' => 'decimal:2',
+            'unit_cost' => 'decimal:6',
+            'costed_cogs' => 'decimal:4',
             'discount' => 'decimal:2',
             'total' => 'decimal:2',
             'created_at' => 'datetime',

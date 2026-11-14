@@ -4,6 +4,7 @@ namespace App\Domains\Organization\Resources;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Illuminate\Support\Facades\Storage;
 
 class BusinessResource extends JsonResource
 {
@@ -19,6 +20,10 @@ class BusinessResource extends JsonResource
             'business_type_id' => $this->business_type_id,
 
             'name' => $this->name,
+
+            'logo' => $this->logo
+                ? Storage::disk('public')->url($this->logo)
+                : null,
 
             'slug' => $this->slug,
 

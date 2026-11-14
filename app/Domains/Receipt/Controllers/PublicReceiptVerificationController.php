@@ -57,6 +57,7 @@ class PublicReceiptVerificationController
             'receipt_number' => $receipt->receipt_number,
             'receipt_type' => data_get($snapshot, 'receipt.type', $receipt->receipt_type),
             'business_name' => data_get($snapshot, 'business.name', $receipt->business?->name),
+            'business_logo' => data_get($snapshot, 'business.logo'),
             'issued_at' => $receipt->issued_at?->toISOString(),
             'amount' => $amount,
             'currency' => data_get($snapshot, 'business.currency'),

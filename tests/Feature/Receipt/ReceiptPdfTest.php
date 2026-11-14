@@ -8,10 +8,13 @@ use App\Domains\Organization\Models\Business;
 use App\Domains\Organization\Models\BusinessUser;
 use App\Domains\Organization\Services\BranchContextService;
 use App\Domains\Receipt\Models\Receipt;
+use App\Domains\Receipt\Renderers\ReceiptPdfRenderer;
 use App\Domains\Sales\Models\Sale;
 use App\Models\User;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Storage;
+use Barryvdh\DomPDF\Facade\Pdf;
 use Tests\Support\CreatesSubscriptionForBusiness;
 use Spatie\Permission\PermissionRegistrar;
 use Tests\TestCase;
@@ -127,6 +130,60 @@ class ReceiptPdfTest extends TestCase
             'Content-Type',
             'application/pdf'
         );
+    }
+
+    public function test_pdf_renderer_embeds_the_historical_logo_after_business_logo_replacement(): void
+    {
+        Storage::fake('public');
+        [$business, $owner] = $this->createBusinessWithOwner();
+        $receipt = $this->createReceipt($business, $owner);
+
+        $historicalPath = 'business-logos/'.$business->id.'/'.\Illuminate\Support\Str::uuid().'.png';
+        $currentPath = 'business-logos/'.$business->id.'/'.\Illuminate\Support\Str::uuid().'.png';
+        $historicalBytes = $this->pngBytes();
+        Storage::disk('public')->put($historicalPath, $historicalBytes);
+        Storage::disk('public')->put($currentPath, $historicalBytes);
+        $business->forceFill(['logo' => $currentPath])->save();
+
+        $snapshot = [
+            'business' => [
+                'id' => $business->id,
+                'name' => $business->name,
+                'logo' => Storage::disk('public')->url($historicalPath),
+                'currency' => 'NGN',
+            ],
+            'receipt' => ['number' => $receipt->receipt_number],
+            'sale' => [],
+            'items' => [],
+            'payments' => [],
+        ];
+        $receipt->forceFill(['snapshot' => $snapshot])->save();
+
+        $pdf = \Mockery::mock(\Barryvdh\DomPDF\PDF::class);
+        $pdf->shouldReceive('setPaper')->once()->andReturnSelf();
+        $pdf->shouldReceive('setOption')->once()->andReturnSelf();
+        Pdf::shouldReceive('loadView')
+            ->once()
+            ->with('receipts.show', \Mockery::on(function ($data) use ($historicalBytes) {
+                return data_get($data, 'snapshot.business.logo')
+                    === 'data:image/png;base64,'.base64_encode($historicalBytes);
+            }))
+            ->andReturn($pdf);
+
+        app(ReceiptPdfRenderer::class)->render($receipt->fresh());
+    }
+
+    private function pngBytes(): string
+    {
+        $chunk = static function (string $type, string $data): string {
+            return pack('N', strlen($data)).$type.$data.pack('N', crc32($type.$data));
+        };
+        $pixels = "\0\0\0\0\0";
+
+        return "\x89PNG\r\n\x1a\n"
+            .$chunk('IHDR', pack('NNC5', 1, 1, 8, 6, 0, 0, 0))
+            .$chunk('IDAT', gzcompress($pixels))
+            .$chunk('IEND', '');
     }
 
     public function test_58mm_pdf_is_supported(): void

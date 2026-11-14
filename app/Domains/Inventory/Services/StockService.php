@@ -19,6 +19,7 @@ class StockService
     public function __construct(
         private readonly InventoryQuantityConverter $quantityConverter,
         private readonly ProductBarcodeBranchMappingService $barcodeMappingService,
+        private readonly InventoryCostingService $costingService,
     ) {}
 
     public function createStock(
@@ -49,7 +50,8 @@ class StockService
         ProductUnit $unit,
         float $quantity,
         ?string $note = null,
-        ?User $user = null
+        ?User $user = null,
+        ?float $unitCost = null,
     ): Stock {
         $this->assertPositiveQuantity($quantity);
 
@@ -60,7 +62,8 @@ class StockService
             $unit,
             $quantity,
             $note,
-            $user
+            $user,
+            $unitCost
         ) {
             $this->assertOwnership($business, $branch, $product, $unit);
 
@@ -80,7 +83,7 @@ class StockService
 
             $stock->update(['quantity' => $after]);
 
-            $this->createMovement(
+            $movement = $this->createMovement(
                 $business,
                 $branch,
                 $product,
@@ -93,6 +96,17 @@ class StockService
                 $after,
                 $note,
                 $user
+            );
+
+            $this->costingService->receive(
+                $business,
+                $branch,
+                $product,
+                $before,
+                $baseQuantity,
+                $unitCost === null ? null : $unitCost / (float) $unit->quantity,
+                $movement,
+                $user,
             );
 
             $this->barcodeMappingService->syncProductBarcodesToBranch(
@@ -149,7 +163,7 @@ class StockService
 
             $stock->update(['quantity' => $after]);
 
-            $this->createMovement(
+            $movement = $this->createMovement(
                 $business,
                 $branch,
                 $product,
@@ -164,6 +178,19 @@ class StockService
                 $user
             );
 
+            $this->costingService->adjust(
+                $business,
+                $branch,
+                $product,
+                $stock,
+                $before,
+                -$baseQuantity,
+                'issue',
+                $movement,
+                $note,
+                $user,
+            );
+
             return $stock->fresh();
         });
     }
@@ -175,7 +202,8 @@ class StockService
         ProductUnit $unit,
         float $quantity,
         ?string $note = null,
-        ?User $user = null
+        ?User $user = null,
+        string $reason = 'adjustment',
     ): Stock {
         if ($quantity === 0.0) {
             throw ValidationException::withMessages([
@@ -190,7 +218,8 @@ class StockService
             $unit,
             $quantity,
             $note,
-            $user
+            $user,
+            $reason
         ) {
             $this->assertOwnership($business, $branch, $product, $unit);
 
@@ -220,7 +249,7 @@ class StockService
 
             $stock->update(['quantity' => $after]);
 
-            $this->createMovement(
+            $movement = $this->createMovement(
                 $business,
                 $branch,
                 $product,
@@ -233,6 +262,19 @@ class StockService
                 $after,
                 $note,
                 $user
+            );
+
+            $this->costingService->adjust(
+                $business,
+                $branch,
+                $product,
+                $stock,
+                $before,
+                $baseQuantity,
+                $reason,
+                $movement,
+                $note,
+                $user,
             );
 
             return $stock->fresh();
@@ -366,6 +408,20 @@ class StockService
                 $user,
                 'stock_transfer',
                 $referenceId
+            );
+
+            $this->costingService->transfer(
+                $business,
+                $fromBranch,
+                $toBranch,
+                $product,
+                $source,
+                $destination,
+                $sourceBefore,
+                $destinationBefore,
+                $baseQuantity,
+                $referenceId,
+                $user,
             );
 
             $this->barcodeMappingService->syncProductBarcodesToBranch(

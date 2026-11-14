@@ -92,12 +92,33 @@ class InventoryAnalyticsService
             ->where('quantity', '<=', 0)
             ->count();
 
+        $valuationQuery = DB::table('stocks')
+            ->leftJoin('inventory_cost_balances as cost_balances', function ($join) use ($business) {
+                $join->on('cost_balances.product_id', '=', 'stocks.product_id')
+                    ->on('cost_balances.branch_id', '=', 'stocks.branch_id')
+                    ->where('cost_balances.business_id', '=', $business->id);
+            })
+            ->where('stocks.business_id', $business->id);
+
+        if ($branch) {
+            $valuationQuery->where('stocks.branch_id', $branch->id);
+        }
+
+        $valuation = (clone $valuationQuery)
+            ->selectRaw('COALESCE(SUM(cost_balances.inventory_value), 0) AS inventory_value')
+            ->selectRaw('COALESCE(SUM(CASE WHEN cost_balances.id IS NULL THEN stocks.quantity ELSE cost_balances.unknown_quantity END), 0) AS unknown_cost_quantity')
+            ->selectRaw('COUNT(DISTINCT CASE WHEN COALESCE(cost_balances.unknown_quantity, stocks.quantity) > 0 THEN stocks.product_id END) AS products_missing_cost')
+            ->first();
+
         return [
             'products' => $products,
             'product_units' => $productUnits,
             'units_in_stock' => $stockQuantity,
             'low_stock_products' => $lowStock,
             'out_of_stock_products' => $outOfStock,
+            'inventory_value_at_recorded_cost' => (float) $valuation->inventory_value,
+            'unknown_cost_quantity' => (float) $valuation->unknown_cost_quantity,
+            'products_missing_cost' => (int) $valuation->products_missing_cost,
         ];
     }
 

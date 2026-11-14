@@ -10,6 +10,7 @@ use App\Domains\Sales\Models\Sale;
 use App\Domains\Sales\Models\SaleItem;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 
 class ReceiptService
@@ -462,7 +463,9 @@ class ReceiptService
             'registration_number' =>
                 $business->registration_number,
             'tax_number' => $business->tax_number,
-            'logo' => $business->logo,
+            'logo' => $business->logo
+                ? Storage::disk('public')->url($business->logo)
+                : null,
             'currency' => $business->currency,
             'timezone' => $business->timezone,
             'country' => $business->default_country,

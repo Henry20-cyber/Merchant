@@ -17,13 +17,18 @@ class ReceiptVerificationTest extends TestCase
 {
     use RefreshDatabase;
 
-    private function issueReceipt(): Receipt
+    private function issueReceipt(bool $withLogo = false): Receipt
     {
         $business = Business::factory()->create([
             'name' => 'Verification Test Store',
             'currency' => 'NGN',
         ]);
         $cashier = User::factory()->create();
+        if ($withLogo) {
+            $business->forceFill([
+                'logo' => 'business-logos/'.$business->id.'/receipt-logo.png',
+            ])->save();
+        }
         BusinessUser::create([
             'business_id' => $business->id,
             'user_id' => $cashier->id,
@@ -60,6 +65,22 @@ class ReceiptVerificationTest extends TestCase
             ->assertJsonPath('data.business_name', 'Verification Test Store')
             ->assertJsonMissingPath('data.customer')
             ->assertJsonMissingPath('data.items');
+    }
+
+    public function test_public_verification_includes_only_the_receipt_business_logo_for_display(): void
+    {
+        $receipt = $this->issueReceipt(withLogo: true);
+        $logoUrl = $receipt->snapshot['business']['logo'];
+
+        $this->getJson('/api/receipts/verify/'.$receipt->verification_token)
+            ->assertOk()
+            ->assertJsonPath('data.business_logo', $logoUrl)
+            ->assertJsonMissingPath('data.customer')
+            ->assertJsonMissingPath('data.items');
+
+        $this->get('/api/receipts/verify/'.$receipt->verification_token)
+            ->assertOk()
+            ->assertSee('<img src="'.$logoUrl.'"', false);
     }
 
     public function test_public_verification_detects_snapshot_tampering(): void

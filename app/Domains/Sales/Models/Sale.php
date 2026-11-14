@@ -97,6 +97,11 @@ class Sale extends Model
     );
   }
 
+  public function returns(): HasMany
+  {
+    return $this->hasMany(SalesReturn::class);
+  }
+
   /**
    * Credit record created for this sale, if applicable.
    */

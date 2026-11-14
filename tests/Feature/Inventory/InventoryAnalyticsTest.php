@@ -5,6 +5,7 @@ namespace Tests\Feature\Inventory;
 use App\Domains\Inventory\Models\Stock;
 use App\Domains\Inventory\Models\StockMovement;
 use App\Domains\Inventory\Services\InventoryAnalyticsService;
+use App\Domains\Inventory\Services\InventoryCostingService;
 use App\Domains\Organization\Models\Business;
 use App\Domains\Organization\Models\Branch;
 use App\Domains\Product\Models\Product;
@@ -65,6 +66,42 @@ class InventoryAnalyticsTest extends TestCase
             'quantity' => $quantity,
             'reorder_level' => $reorderLevel,
         ]);
+    }
+
+    public function test_inventory_overview_values_stock_at_recorded_base_unit_cost(): void
+    {
+        $business = Business::factory()->create();
+        $branch = $this->branchFor($business);
+        [$product] = $this->createProductWithBaseUnit($business, 'Valued item', 'VALUE-001');
+        $this->createStock($business, $product, $product->units()->firstOrFail(), 7);
+        app(InventoryCostingService::class)->receive(
+            $business,
+            $branch,
+            $product,
+            0,
+            7,
+            100,
+        );
+
+        $overview = app(InventoryAnalyticsService::class)->overviewMetrics($business, $branch);
+
+        $this->assertSame(700.0, $overview['inventory_value_at_recorded_cost']);
+        $this->assertSame(0, $overview['products_missing_cost']);
+        $this->assertSame(0.0, $overview['unknown_cost_quantity']);
+    }
+
+    public function test_inventory_with_no_cost_ledger_is_reported_as_unvalued(): void
+    {
+        $business = Business::factory()->create();
+        $branch = $this->branchFor($business);
+        [$product] = $this->createProductWithBaseUnit($business, 'Uncosted item', 'UNKNOWN-001');
+        $this->createStock($business, $product, $product->units()->firstOrFail(), 7);
+
+        $overview = app(InventoryAnalyticsService::class)->overviewMetrics($business, $branch);
+
+        $this->assertSame(0.0, $overview['inventory_value_at_recorded_cost']);
+        $this->assertSame(7.0, $overview['unknown_cost_quantity']);
+        $this->assertSame(1, $overview['products_missing_cost']);
     }
 
     /**

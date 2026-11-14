@@ -3,6 +3,7 @@
 namespace Tests\Feature\Inventory;
 
 use App\Domains\Inventory\Services\StockService;
+use App\Domains\Inventory\Models\InventoryCostBalance;
 use App\Domains\Organization\Models\Business;
 use App\Domains\Organization\Models\Branch;
 use App\Domains\Product\Models\Product;
@@ -86,6 +87,95 @@ class StockMovementTest extends TestCase
             'quantity_before' => 0,
             'quantity_after' => 50,
         ]);
+    }
+
+    public function test_receipts_keep_branch_weighted_average_cost_and_purchase_history(): void
+    {
+        $business = Business::factory()->create();
+        [$product, $unit] = $this->createProductWithBaseUnit($business);
+        $branch = $this->branchFor($business);
+        $service = app(StockService::class);
+
+        $service->receive($business, $branch, $product, $unit, 50, null, null, 250);
+        $service->receive($business, $branch, $product, $unit, 50, null, null, 350);
+
+        $balance = InventoryCostBalance::query()
+            ->where('business_id', $business->id)
+            ->where('branch_id', $branch->id)
+            ->where('product_id', $product->id)
+            ->firstOrFail();
+
+        $this->assertEquals(100, (float) $balance->known_quantity);
+        $this->assertEquals(30000, (float) $balance->inventory_value);
+        $this->assertEquals(300, (float) $balance->average_unit_cost);
+        $this->assertDatabaseHas('inventory_cost_entries', ['type' => 'receipt', 'unit_cost' => 250]);
+        $this->assertDatabaseHas('inventory_cost_entries', ['type' => 'receipt', 'unit_cost' => 350]);
+    }
+
+    public function test_unknown_opening_cost_is_not_guessed_and_known_cogs_resumes_after_it_is_consumed(): void
+    {
+        $business = Business::factory()->create();
+        [$product, $unit] = $this->createProductWithBaseUnit($business);
+        $unit->update(['cost_price' => 0]);
+        $branch = $this->branchFor($business);
+        $stockService = app(StockService::class);
+        $stockService->receive($business, $branch, $product, $unit, 5);
+        $stockService->receive($business, $branch, $product, $unit, 5, null, null, 100);
+        $stock = \App\Domains\Inventory\Models\Stock::where('business_id', $business->id)
+            ->where('branch_id', $branch->id)->where('product_id', $product->id)->firstOrFail();
+
+        $costing = app(\App\Domains\Inventory\Services\InventoryCostingService::class);
+        $unknownSale = $costing->consumeSale($business, $branch, $product, $unit, $stock, 5, (string) \Illuminate\Support\Str::uuid());
+        $this->assertSame('unknown', $unknownSale['cost_basis_status']);
+        $this->assertNull($unknownSale['unit_cost']);
+        $stock->decrement('quantity', 5);
+
+        $knownSale = $costing->consumeSale($business, $branch, $product, $unit, $stock->fresh(), 5, (string) \Illuminate\Support\Str::uuid());
+        $this->assertSame('complete', $knownSale['cost_basis_status']);
+        $this->assertEquals(100, $knownSale['unit_cost']);
+        $this->assertEquals(500, $knownSale['costed_cogs']);
+    }
+
+    public function test_branch_transfer_moves_cost_value_without_creating_a_receipt_or_profit(): void
+    {
+        $business = Business::factory()->create();
+        [$product, $unit] = $this->createProductWithBaseUnit($business);
+        $source = $this->branchFor($business);
+        $destination = Branch::create([
+            'business_id' => $business->id,
+            'name' => 'Cost destination',
+            'code' => 'COST-DEST-' . $business->id,
+            'city' => 'Lagos', 'state' => 'Lagos', 'country' => 'Nigeria', 'is_head_office' => false,
+        ]);
+        $service = app(StockService::class);
+        $service->receive($business, $source, $product, $unit, 10, null, null, 200);
+        $service->receive($business, $destination, $product, $unit, 10, null, null, 400);
+        $service->transfer($business, $source, $destination, $product, $unit, 5);
+
+        $sourceCost = InventoryCostBalance::where('branch_id', $source->id)->where('product_id', $product->id)->firstOrFail();
+        $destinationCost = InventoryCostBalance::where('branch_id', $destination->id)->where('product_id', $product->id)->firstOrFail();
+        $this->assertEquals(1000, (float) $sourceCost->inventory_value);
+        $this->assertEquals(5000, (float) $destinationCost->inventory_value);
+        $this->assertEquals(6000, (float) $sourceCost->inventory_value + (float) $destinationCost->inventory_value);
+        $this->assertSame(2, \App\Domains\Inventory\Models\InventoryCostEntry::where('type', 'transfer_out')->count() + \App\Domains\Inventory\Models\InventoryCostEntry::where('type', 'transfer_in')->count());
+    }
+
+    public function test_purchase_returns_and_damage_writeoffs_reduce_branch_inventory_at_weighted_average(): void
+    {
+        $business = Business::factory()->create();
+        [$product, $unit] = $this->createProductWithBaseUnit($business);
+        $branch = $this->branchFor($business);
+        $service = app(StockService::class);
+        $service->receive($business, $branch, $product, $unit, 4, null, null, 25);
+
+        $service->adjust($business, $branch, $product, $unit, -1, 'supplier return', null, 'purchase_return');
+        $service->adjust($business, $branch, $product, $unit, -1, 'damaged stock', null, 'damage_writeoff');
+
+        $balance = InventoryCostBalance::where('business_id', $business->id)->where('branch_id', $branch->id)->where('product_id', $product->id)->firstOrFail();
+        $this->assertEquals(2, (float) $balance->known_quantity);
+        $this->assertEquals(50, (float) $balance->inventory_value);
+        $this->assertDatabaseHas('inventory_cost_entries', ['type' => 'purchase_return_out', 'value_delta' => -25]);
+        $this->assertDatabaseHas('inventory_cost_entries', ['type' => 'damage_writeoff_out', 'value_delta' => -25]);
     }
 
     public function test_stock_can_be_issued(): void

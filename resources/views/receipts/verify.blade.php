@@ -24,6 +24,9 @@
 <body>
 <main>
     <div class="brand">Account · Receipt verification</div>
+    @if(!empty($verification['business_logo']))
+        <img src="{{ $verification['business_logo'] }}" alt="" style="display:block;max-width:100%;max-height:56px;width:auto;height:auto;object-fit:contain;margin:12px auto 0;">
+    @endif
     <h1>{{ $verification['business_name'] ?: 'Business receipt' }}</h1>
     <div class="status {{ $verification['verification_status'] }}">
         @switch($verification['verification_status'])
