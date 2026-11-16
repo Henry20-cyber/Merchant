@@ -10,8 +10,8 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\RateLimiter;
-use Illuminate\Support\Str;
 use Illuminate\Support\ServiceProvider;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 
 class AppServiceProvider extends ServiceProvider
@@ -47,21 +47,39 @@ class AppServiceProvider extends ServiceProvider
             // Account-level failed-attempt lockout is enforced by
             // LoginLockoutService. Keep this middleware limit IP-based so it
             // does not pre-empt the fifth failed credential attempt.
-            return Limit::perMinute(20)->by('login-ip:' . $request->ip());
+            return Limit::perMinute(20)->by('login-ip:'.$request->ip());
         });
 
         RateLimiter::for('register', function (Request $request) {
             $email = Str::lower(trim((string) $request->input('owner.email', '')));
 
             $limits = [
-                Limit::perHour(5)->by('register-ip:' . $request->ip()),
+                Limit::perHour(5)->by('register-ip:'.$request->ip()),
             ];
 
             if ($email !== '') {
-                $limits[] = Limit::perHour(5)->by('register-email:' . $email);
+                $limits[] = Limit::perHour(5)->by('register-email:'.$email);
             }
 
             return $limits;
+        });
+
+        RateLimiter::for('registration-email-code', function (Request $request) {
+            $email = Str::lower(trim((string) $request->input('email', '')));
+
+            return [
+                Limit::perHour(10)->by('registration-email-code-ip:'.$request->ip()),
+                Limit::perHour(5)->by('registration-email-code-email:'.$email),
+            ];
+        });
+
+        RateLimiter::for('registration-email-verify', function (Request $request) {
+            $email = Str::lower(trim((string) $request->input('email', '')));
+
+            return [
+                Limit::perHour(20)->by('registration-email-verify-ip:'.$request->ip()),
+                Limit::perHour(10)->by('registration-email-verify-email:'.$email),
+            ];
         });
 
         RateLimiter::for('employee-registration', function (Request $request) {
@@ -69,16 +87,16 @@ class AppServiceProvider extends ServiceProvider
             $merchantId = Str::upper(trim((string) $request->input('merchant_id', '')));
 
             $limits = [
-                Limit::perHour(5)->by('employee-register-ip:' . $request->ip()),
+                Limit::perHour(5)->by('employee-register-ip:'.$request->ip()),
             ];
 
             if ($email !== '') {
-                $limits[] = Limit::perHour(5)->by('employee-register-email:' . $email);
+                $limits[] = Limit::perHour(5)->by('employee-register-email:'.$email);
             }
 
             if ($merchantId !== '') {
                 $limits[] = Limit::perHour(10)->by(
-                    'employee-register-merchant:' . $merchantId . '|ip:' . $request->ip()
+                    'employee-register-merchant:'.$merchantId.'|ip:'.$request->ip()
                 );
             }
 
@@ -92,20 +110,20 @@ class AppServiceProvider extends ServiceProvider
 
             return $userId
                 ? [
-                    Limit::perMinute(180)->by('api-user:' . $userId),
-                    Limit::perMinute(1200)->by('api-ip:' . $request->ip()),
+                    Limit::perMinute(180)->by('api-user:'.$userId),
+                    Limit::perMinute(1200)->by('api-ip:'.$request->ip()),
                 ]
-                : Limit::perMinute(60)->by('api-ip:' . $request->ip());
+                : Limit::perMinute(60)->by('api-ip:'.$request->ip());
         });
 
         RateLimiter::for('public-api', function (Request $request) {
-            return Limit::perMinute(60)->by('public-api-ip:' . $request->ip());
+            return Limit::perMinute(60)->by('public-api-ip:'.$request->ip());
         });
 
         // Paystack retries are expected; allow bursts without leaving the
         // webhook endpoint unlimited. Signature verification remains mandatory.
         RateLimiter::for('paystack-webhook', function (Request $request) {
-            return Limit::perMinute(300)->by('paystack-webhook-ip:' . $request->ip());
+            return Limit::perMinute(300)->by('paystack-webhook-ip:'.$request->ip());
         });
     }
 

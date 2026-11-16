@@ -3,6 +3,8 @@
 use App\Domains\Identity\Controllers\AuthController;
 use App\Domains\Identity\Controllers\RoleController;
 use App\Domains\Identity\Controllers\EmployeeRegistrationController;
+use App\Domains\Identity\Controllers\RegistrationEmailVerificationController;
+use App\Domains\Organization\Controllers\RegistrationLocationController;
 
 use App\Domains\Product\Controllers\ProductController;
 use App\Domains\Inventory\Controllers\InventoryController;
@@ -47,6 +49,11 @@ Route::post('/auth/register', [
     'register',
 ])->middleware('throttle:register');
 
+Route::post('/auth/registration/email-code', [RegistrationEmailVerificationController::class, 'send'])
+    ->middleware('throttle:registration-email-code');
+Route::post('/auth/registration/verify-email', [RegistrationEmailVerificationController::class, 'verify'])
+    ->middleware('throttle:registration-email-verify');
+
 Route::post('/auth/register-employee', [
     EmployeeRegistrationController::class,
     'register',
@@ -82,6 +89,10 @@ Route::get('/business-types', [
     BusinessTypeController::class,
     'index',
 ])->middleware('throttle:public-api');
+
+Route::get('/locations/countries', [RegistrationLocationController::class, 'countries'])->middleware('throttle:public-api');
+Route::get('/locations/countries/{countryCode}/states', [RegistrationLocationController::class, 'states'])->middleware('throttle:public-api');
+Route::get('/locations/countries/{countryCode}/states/{state}/cities', [RegistrationLocationController::class, 'cities'])->middleware('throttle:public-api');
 
 Route::get('/subscription-plans', [
     SubscriptionController::class,

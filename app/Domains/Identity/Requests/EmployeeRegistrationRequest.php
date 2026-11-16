@@ -3,10 +3,18 @@
 namespace App\Domains\Identity\Requests;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rules\Password;
 
 class EmployeeRegistrationRequest extends FormRequest
 {
+    protected function prepareForValidation(): void
+    {
+        if (is_string($email = $this->input('email'))) {
+            $this->merge(['email' => Str::lower(trim($email))]);
+        }
+    }
+
     public function authorize(): bool
     {
         return true;

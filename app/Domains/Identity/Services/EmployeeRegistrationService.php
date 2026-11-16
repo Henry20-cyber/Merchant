@@ -13,6 +13,7 @@ class EmployeeRegistrationService
 {
     public function __construct(
         private BusinessJoinRequestService $joinRequestService,
+        private UserEmailUniquenessService $userEmailUniqueness,
     ) {}
 
     public function register(array $data): array
@@ -31,19 +32,11 @@ class EmployeeRegistrationService
                 ]);
             }
 
-            if (
-                User::query()
-                    ->where('email', $data['email'])
-                    ->exists()
-            ) {
-                throw ValidationException::withMessages([
-                    'email' => 'A user with this email already exists.',
-                ]);
-            }
+            $email = $this->userEmailUniqueness->lockAndAssertAvailable($data['email'], 'email');
 
             $user = User::create([
                 'name' => $data['name'],
-                'email' => $data['email'],
+                'email' => $email,
                 'password' => Hash::make($data['password']),
             ]);
 

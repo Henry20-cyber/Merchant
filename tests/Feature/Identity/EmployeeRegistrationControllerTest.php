@@ -9,6 +9,7 @@ use App\Models\User;
 use Database\Seeders\PermissionSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use Spatie\Permission\Models\Role;
 use Tests\TestCase;
 
 class EmployeeRegistrationControllerTest extends TestCase
@@ -103,7 +104,7 @@ class EmployeeRegistrationControllerTest extends TestCase
 
     public function test_employee_can_request_a_business_role(): void
     {
-        $role = \Spatie\Permission\Models\Role::query()
+        $role = Role::query()
             ->where('team_id', $this->business->id)
             ->where('name', 'Cashier')
             ->firstOrFail();
@@ -138,7 +139,7 @@ class EmployeeRegistrationControllerTest extends TestCase
 
     public function test_employee_cannot_request_owner_role(): void
     {
-        $ownerRole = \Spatie\Permission\Models\Role::query()
+        $ownerRole = Role::query()
             ->where('team_id', $this->business->id)
             ->where('name', 'Owner')
             ->firstOrFail();
@@ -191,6 +192,28 @@ class EmployeeRegistrationControllerTest extends TestCase
         ]);
 
         $response->assertStatus(422);
+    }
+
+    public function test_duplicate_email_is_rejected_without_case_sensitivity(): void
+    {
+        $initialUserCount = User::query()->count();
+        User::factory()->create([
+            'email' => 'EXISTING.EMPLOYEE@EXAMPLE.COM',
+        ]);
+
+        $this->postJson('/api/auth/register-employee', [
+            'name' => 'Duplicate User',
+            'email' => 'existing.employee@example.com',
+            'password' => 'password123',
+            'password_confirmation' => 'password123',
+            'merchant_id' => $this->business->merchant_id,
+        ])->assertUnprocessable()->assertJsonValidationErrors('email');
+
+        $this->assertSame($initialUserCount + 1, User::query()->count());
+        $this->assertSame(
+            1,
+            User::query()->whereRaw('LOWER(email) = ?', ['existing.employee@example.com'])->count(),
+        );
     }
 
     public function test_required_registration_fields_are_validated(): void
